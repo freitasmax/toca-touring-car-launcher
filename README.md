@@ -98,6 +98,13 @@ In Windows settings, open **Apps → Installed apps**, find **TOCA Touring Car
 Championship** and choose **Uninstall**. You decide whether to keep your records
 and settings. Your disc image is not deleted.
 
+## AI use
+
+Most of this project's code and texts were written with Anthropic's Claude Code.
+A person made the decisions, approved each step and tested it in the real game.
+[tocafix](https://github.com/tijayfly/tocafix), which this project is based on,
+also states that it was made with Claude's assistance.
+
 ## Credits and rights
 
 TOCA Touring Car Championship is © Codemasters. This project is not affiliated

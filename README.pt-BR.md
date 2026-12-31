@@ -100,6 +100,14 @@ Nas configurações do Windows, abra **Aplicativos → Aplicativos instalados**,
 **TOCA Touring Car Championship** e escolha **Desinstalar**. Você decide se
 mantém os recordes e as configurações. A imagem do seu disco não é apagada.
 
+## Uso de IA
+
+O código e os textos deste projeto foram escritos em grande parte com o Claude
+Code, da Anthropic. As decisões, a aprovação de cada etapa e os testes no jogo
+real foram feitos por uma pessoa. O
+[tocafix](https://github.com/tijayfly/tocafix), em que o projeto se baseia,
+também declara ajuda do Claude.
+
 ## Créditos e direitos
 
 TOCA Touring Car Championship é © Codemasters. Este projeto não é afiliado à
