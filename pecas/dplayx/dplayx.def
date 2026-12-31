@@ -1,0 +1,4 @@
+LIBRARY dplayx
+EXPORTS
+    DirectPlayCreate=DirectPlayCreate@12 @1
+    DirectPlayEnumerateA=DirectPlayEnumerateA@8 @2

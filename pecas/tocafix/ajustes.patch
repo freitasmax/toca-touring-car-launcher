@@ -1,0 +1,1254 @@
+diff --git a/common/shared.h b/common/shared.h
+index 1b70b9a..a2a5cf0 100644
+--- a/common/shared.h
++++ b/common/shared.h
+@@ -9,9 +9,11 @@ namespace tf {
+ constexpr const char* kTourcarsSha256 =
+     "785014f131fe23e6b880a70be6a9b0f955a84c314a56bfa1591e95968fd722bd";
+ 
+-// %LOCALAPPDATA%\tocafix
++// The folder the launcher names in TOCA_DADOS, or else %LOCALAPPDATA%\tocafix
+ inline std::wstring RootDir() {
+     wchar_t buf[MAX_PATH];
++    DWORD own = GetEnvironmentVariableW(L"TOCA_DADOS", buf, MAX_PATH);
++    if (own && own < MAX_PATH) return buf;
+     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+     std::wstring base = (n && n < MAX_PATH) ? std::wstring(buf) : std::wstring(L"C:");
+     return base + L"\\tocafix";
+diff --git a/runtime/dllmain.cpp b/runtime/dllmain.cpp
+index 1dad601..5b7e2a7 100644
+--- a/runtime/dllmain.cpp
++++ b/runtime/dllmain.cpp
+@@ -19,6 +19,7 @@
+ #include "comtrace.h"
+ #include "emu/emu.h"
+ #include "input.h"
++#include "pad.h"
+ #include "widescreen.h"
+ #include "extras.h"
+ #include "music.h"
+@@ -121,6 +122,7 @@ FindWindowA_t o_FindWindowA;
+ void WINAPI h_ExitProcess(UINT code) {
+     TFLOG("ExitProcess(0x%08x) called from %p", code, RET_ADDR());
+     ComTraceSummary();
++    PadStop();
+     o_ExitProcess(code);
+ }
+ 
+@@ -133,6 +135,7 @@ HANDLE g_mainThread = nullptr;  // the game thread (first to create a window)
+ 
+ HWND WINAPI h_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR name, DWORD style, int x, int y, int w, int h, HWND parent,
+                               HMENU menu, HINSTANCE inst, LPVOID param) {
++    ex &= ~DWORD(WS_EX_TOPMOST);  // the game asks to stay above everything, which defeats Alt+Tab
+     HWND r = o_CreateWindowExA(ex, cls, name, style, x, y, w, h, parent, menu, inst, param);
+     if (!g_mainThread)
+         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_mainThread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+@@ -294,9 +297,16 @@ void Init() {
+     TFLOG("tocafix runtime loaded (milestone 1)");
+     TFLOG("command line: %s", GetCommandLineA());
+     {
++        // The CD path is the third token (exe, install path, CD path), whichever of them are quoted.
+         const char* c = GetCommandLineA();
+-        int quotes = 0;
+-        for (; *c; ++c) if (*c == '"' && ++quotes == 5) { g_cdDrive = (char)toupper((unsigned char)c[1]); break; }
++        for (int token = 0; *c; ++token) {
++            while (*c == 0x20 || *c == 0x09) ++c;
++            bool quoted = *c == 0x22;
++            if (quoted) ++c;
++            if (token == 2) { g_cdDrive = (char)toupper((unsigned char)*c); break; }
++            while (*c && (quoted ? *c != 0x22 : *c != 0x20 && *c != 0x09)) ++c;
++            if (quoted && *c) ++c;
++        }
+         TFLOG("virtual CD drive letter: %c", g_cdDrive ? g_cdDrive : '?');
+     }
+     HMODULE exe = GetModuleHandleW(nullptr);
+diff --git a/runtime/emu/emu.h b/runtime/emu/emu.h
+index 6279568..15f46da 100644
+--- a/runtime/emu/emu.h
++++ b/runtime/emu/emu.h
+@@ -22,6 +22,8 @@ struct Config {
+     int aniso = 16;   // [render] anisotropy
+     bool vsync = true;  // [render] vsync
+     bool fog = true;    // [render] fog
++    int height = 0;     // [render] height: rows the picture is drawn with, 0 = the screen's own
++    int crt = 0;        // [render] crt: 0 off, 1 scan lines, 2 a colour tube
+     bool texFilter = true;  // [render] texture_filter: smooth magnified textures in 3D (false: raw texels)
+ };
+ extern Config g_cfg;
+diff --git a/runtime/emu/emu_ddraw.cpp b/runtime/emu/emu_ddraw.cpp
+index acf5569..0511f58 100644
+--- a/runtime/emu/emu_ddraw.cpp
++++ b/runtime/emu/emu_ddraw.cpp
+@@ -725,6 +725,10 @@ void EmuLoadConfig() {
+     emu::g_cfg.vsync = GetPrivateProfileIntW(L"render", L"vsync", 1, ini.c_str()) != 0;
+     emu::g_cfg.fog = GetPrivateProfileIntW(L"render", L"fog", 1, ini.c_str()) != 0;
+     emu::g_cfg.texFilter = GetPrivateProfileIntW(L"render", L"texture_filter", 1, ini.c_str()) != 0;
++    emu::g_cfg.height = GetPrivateProfileIntW(L"render", L"height", 0, ini.c_str());
++    if (emu::g_cfg.height) emu::g_cfg.height = std::min(4320, std::max(480, emu::g_cfg.height));
++    emu::g_cfg.crt = GetPrivateProfileIntW(L"render", L"crt", 0, ini.c_str());
++    if (emu::g_cfg.crt < 0 || emu::g_cfg.crt > 2) emu::g_cfg.crt = 0;
+     if (emu::g_cfg.msaa < 1) emu::g_cfg.msaa = 1;
+     if (emu::g_cfg.aniso < 1) emu::g_cfg.aniso = 1;
+     if (emu::g_cfg.aniso > 16) emu::g_cfg.aniso = 16;
+diff --git a/runtime/emu/emu_render.cpp b/runtime/emu/emu_render.cpp
+index bb92fdc..adc208c 100644
+--- a/runtime/emu/emu_render.cpp
++++ b/runtime/emu/emu_render.cpp
+@@ -63,6 +63,11 @@ static ID3D11PixelShader* g_psComp = nullptr;
+ static ID3D11PixelShader* g_psPunch = nullptr;
+ static ID3D11PixelShader* g_psSolid = nullptr;
+ static ID3D11PixelShader* g_psVideo = nullptr;
++static ID3D11PixelShader* g_psOut = nullptr;
++// The finished picture at its own size, when that isn't the window's or it gets the CRT look on the way out.
++static ID3D11Texture2D* g_midTex = nullptr;
++static ID3D11RenderTargetView* g_midRtv = nullptr;
++static ID3D11ShaderResourceView* g_midSrv = nullptr;
+ static ID3D11Texture2D* g_vidTex = nullptr;
+ static ID3D11ShaderResourceView* g_vidSrv = nullptr;
+ static UINT g_vidW = 0, g_vidH = 0;
+@@ -301,7 +306,32 @@ float4 PSPunch(FOut i) : SV_Target {
+ }
+ 
+ float4 PSSolid(FOut i) : SV_Target { return csolid; }
+-float4 PSVideo(FOut i) : SV_Target { return float4(tex0.Sample(smpLin, i.uv).rgb, 1); }
++
++// Final passes: csize = window w, h; cmap = picture w, h, CRT look, rows of a scan line; csolid.x = stripe width.
++// The CRT look is the one of the Colin McRae Rally launcher (cmr-hooks, crt.rs): lines bright in the middle, and
++// for the tube red, green and blue stripes in turn; both keep the picture's overall light.
++float3 Crt(float3 c, float2 P) {
++    if (cmap.z < 0.5) return c;
++    float t = (fmod(floor(P.y), cmap.w) * 2 + 1) / cmap.w - 1;
++    float beam = (1 - t * t) * (1 - t * t);
++    c *= 0.42 + 0.88 * beam;
++    if (cmap.z > 1.5) {
++        float n = fmod(floor(P.x / csolid.x), 3);
++        c *= n < 0.5 ? float3(1.19, 0.85, 0.85) : n < 1.5 ? float3(0.85, 1.19, 0.85) : float3(0.85, 0.85, 1.19);
++    }
++    return saturate(c);
++}
++float4 PSVideo(FOut i) : SV_Target { return float4(Crt(tex0.Sample(smpLin, i.uv).rgb, i.pos.xy), 1); }
++// Enlarging keeps the pixels even and crisp: only the edge between two of them is blended.
++float4 PSOut(FOut i) : SV_Target {
++    float2 src = i.pos.xy / csize.xy * cmap.xy;
++    float2 scale = csize.xy / cmap.xy;
++    if (scale.y > 1.001) {
++        float2 tl = floor(src), d = src - tl - 0.5, r = 0.5 - 0.5 / scale;
++        src = tl + (d - clamp(d, -r, r)) * scale + 0.5;
++    }
++    return float4(Crt(gpuT.Sample(smpLin, src / cmap.xy).rgb, i.pos.xy), 1);
++}
+ )HLSL";
+ 
+ using D3DCompile_t = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT,
+@@ -346,6 +376,10 @@ bool Init(HWND hwnd) {
+     // widescreen geometry fills the sides.
+     g_rtW = g_winW;
+     g_rtH = g_winH;
++    if (g_cfg.height && UINT(g_cfg.height) != g_winH) {
++        g_rtH = UINT(g_cfg.height);
++        g_rtW = std::max(640u, UINT(double(g_rtH) * g_winW / g_winH / 4 + 0.5) * 4);  // even sides: 640 lands on whole pixels
++    }
+ 
+     HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+     if (!dc) dc = LoadLibraryW(L"d3dcompiler_43.dll");
+@@ -409,6 +443,10 @@ bool Init(HWND hwnd) {
+     ID3DBlob* psp = Compile("PSPunch", "ps_4_0");
+     ID3DBlob* pss = Compile("PSSolid", "ps_4_0");
+     ID3DBlob* psv = Compile("PSVideo", "ps_4_0");
++    if (ID3DBlob* pso = Compile("PSOut", "ps_4_0")) {
++        g_dev->CreatePixelShader(pso->GetBufferPointer(), pso->GetBufferSize(), nullptr, &g_psOut);
++        pso->Release();
++    }
+     if (psv) { g_dev->CreatePixelShader(psv->GetBufferPointer(), psv->GetBufferSize(), nullptr, &g_psVideo); psv->Release(); }
+     InitializeCriticalSection(&g_presentLock);
+     if (!vs || !vsf || !ps || !psc || !psp || !pss) return false;
+@@ -463,7 +501,20 @@ bool Init(HWND hwnd) {
+     rd.DepthClipEnable = TRUE;
+     g_dev->CreateRasterizerState(&rd, &g_rasterFull);
+ 
++    if (g_psOut && (g_rtW != g_winW || g_rtH != g_winH || g_cfg.crt)) {
++        td = {};
++        td.Width = g_rtW; td.Height = g_rtH; td.MipLevels = 1; td.ArraySize = 1;
++        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
++        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++        if (SUCCEEDED(g_dev->CreateTexture2D(&td, nullptr, &g_midTex))) {
++            g_dev->CreateRenderTargetView(g_midTex, nullptr, &g_midRtv);
++            g_dev->CreateShaderResourceView(g_midTex, nullptr, &g_midSrv);
++        }
++    }
++    if (!g_midSrv) { g_rtW = g_winW; g_rtH = g_winH; SafeRelease(g_midRtv); }
++
+     g_ready = true;
++    Log("picture: height %d, CRT look %d", g_cfg.height, g_cfg.crt);
+     Log("renderer ready: window %ux%u, 3D layer %ux%u, MSAA %ux, anisotropic %dx", g_winW, g_winH, g_rtW, g_rtH, g_samples, g_cfg.aniso);
+     return true;
+ }
+@@ -543,6 +594,18 @@ static void SetComp(float w, float h, uint32_t fmt, const float* solid = nullptr
+     g_ctx->Unmap(g_cbComp, 0);
+ }
+ 
++static void SetOut() {
++    D3D11_MAPPED_SUBRESOURCE m;
++    if (FAILED(g_ctx->Map(g_cbComp, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
++    CBComp c = {};
++    c.size[0] = float(g_winW); c.size[1] = float(g_winH);
++    c.solid[0] = g_winH >= 2000 ? 2.0f : 1.0f;
++    c.map[0] = float(g_rtW); c.map[1] = float(g_rtH);
++    c.map[2] = float(g_cfg.crt); c.map[3] = float(std::max(3u, g_winH / 270));
++    memcpy(m.pData, &c, sizeof c);
++    g_ctx->Unmap(g_cbComp, 0);
++}
++
+ static void FullscreenPass() {
+     g_ctx->IASetInputLayout(nullptr);
+     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+@@ -617,7 +680,8 @@ static void Composite(Surface* s, float mode) {
+     Mapping mp = MapFor(s);
+     UploadCpu(s);
+     UploadPalette(s);
+-    g_ctx->ResolveSubresource(L->resolved, 0, L->color, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
++    if (g_samples > 1) g_ctx->ResolveSubresource(L->resolved, 0, L->color, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
++    else g_ctx->CopyResource(L->resolved, L->color);
+     g_ctx->OMSetBlendState(g_blendNone, nullptr, 0xFFFFFFFF);
+     g_ctx->OMSetDepthStencilState(g_depthOff, 0);
+     SetComp(float(s->w), float(s->h), s->fmt == Fmt::Pal8 ? 8 : 16, nullptr, 0, &mp, mode);
+@@ -642,11 +706,22 @@ void Present(Surface* front) {
+     if (!front->layer) return;
+     FlushPunch(front);
+     UnbindSrvs();
+-    g_ctx->OMSetRenderTargets(1, &g_scRtv, nullptr);
++    ID3D11RenderTargetView* target = g_midRtv ? g_midRtv : g_scRtv;
++    g_ctx->OMSetRenderTargets(1, &target, nullptr);
+     float black[4] = {0, 0, 0, 1};
+-    g_ctx->ClearRenderTargetView(g_scRtv, black);
+-    SetViewportPx(0, 0, float(g_winW), float(g_winH));
++    g_ctx->ClearRenderTargetView(target, black);
++    SetViewportPx(0, 0, float(g_rtW), float(g_rtH));
+     Composite(front, 0);
++    if (g_midRtv) {
++        g_ctx->OMSetRenderTargets(1, &g_scRtv, nullptr);
++        SetViewportPx(0, 0, float(g_winW), float(g_winH));
++        SetOut();
++        g_ctx->PSSetShader(g_psOut, nullptr, 0);
++        g_ctx->PSSetShaderResources(3, 1, &g_midSrv);
++        g_ctx->PSSetSamplers(1, 1, &g_smpLin);
++        FullscreenPass();
++        UnbindSrvs();
++    }
+     g_sc->Present(g_cfg.vsync ? 1 : 0, 0);
+     tfHeartbeat = GetTickCount();
+     g_primaryDirty = false;
+@@ -679,7 +754,7 @@ void ShowVideoFrame(const uint32_t* px, UINT w, UINT h) {
+         SetViewportPx((W - vw) / 2, (H - vh) / 2, vw, vh);
+         g_ctx->OMSetBlendState(g_blendNone, nullptr, 0xFFFFFFFF);
+         g_ctx->OMSetDepthStencilState(g_depthOff, 0);
+-        SetComp(float(w), float(h), 0);
++        SetOut();
+         g_ctx->PSSetShader(g_psVideo, nullptr, 0);
+         g_ctx->PSSetShaderResources(0, 1, &g_vidSrv);
+         g_ctx->PSSetSamplers(1, 1, &g_smpLin);
+diff --git a/runtime/engine.cpp b/runtime/engine.cpp
+index 9d16b4c..60b79bb 100644
+--- a/runtime/engine.cpp
++++ b/runtime/engine.cpp
+@@ -30,6 +30,8 @@ namespace {
+ 
+ bool g_interpolate = true;   // keep the 30 Hz simulation, show interpolated frames in between
+ double g_simHz = 30.0;
++int g_fps = 0;               // [render] fps: 30 (the game's own), 60, or 0 for as many as the display shows
++LONGLONG g_capTicks = 0, g_nextShow = 0;  // 60 on a faster display: the time between pictures, when the next is due
+ float g_drawScale = 2.5f;
+ LARGE_INTEGER g_freq, g_last;
+ int g_frames = 0;
+@@ -429,7 +431,7 @@ void __cdecl RaceFrameEnd() {
+     LONGLONG period = LONGLONG(double(g_freq.QuadPart) / g_simHz);
+     if (!g_last.QuadPart || now.QuadPart - g_last.QuadPart > period * 4) g_last = now;  // first frame / long stall
+     LONGLONG start = g_last.QuadPart, end = start + period;
+-    bool interp = g_interpolate && emu::g_mode.bpp == 16 && emu::g_primary && emu::g_primary->back;
++    bool interp = g_interpolate && g_fps != 30 && emu::g_mode.bpp == 16 && emu::g_primary && emu::g_primary->back;
+     bool wasInterp = emu::r::InterpActive();
+     emu::r::g_interp = interp;
+     emu::r::g_interpStamp = GetTickCount();
+@@ -444,8 +446,22 @@ void __cdecl RaceFrameEnd() {
+         g_realDraws = emu::r::g_drawCount - g_frameDraws0;
+         bool blend = wasInterp && !g_prev.empty();
+         for (;;) {
++            if (g_capTicks) {
++                LONGLONG due = shown && g_nextShow > end ? end : g_nextShow;
++                for (;;) {
++                    QueryPerformanceCounter(&now);
++                    LONGLONG left = due - now.QuadPart;
++                    if (left <= 0 || left > g_capTicks * 2) break;
++                    if (left * 1000 / g_freq.QuadPart > 2) Sleep(1);
++                    else YieldProcessor();
++                }
++            }
+             QueryPerformanceCounter(&now);
+             if (now.QuadPart >= end && shown) break;
++            if (g_capTicks) {
++                if (now.QuadPart - g_nextShow > g_capTicks || g_nextShow - now.QuadPart > g_capTicks) g_nextShow = now.QuadPart;
++                g_nextShow += g_capTicks;
++            }
+             float a = float(double(now.QuadPart - start) / double(period));
+             if (a > 1) a = 1;
+             bool ok;
+@@ -635,6 +651,14 @@ void EngineInstall() {
+     emu::r::g_drawFilter = &DrawFilter;
+     QueryPerformanceFrequency(&g_freq);
+     g_interpolate = GetPrivateProfileIntW(L"render", L"interpolate", 1, ini.c_str()) != 0;
++    g_fps = GetPrivateProfileIntW(L"render", L"fps", 0, ini.c_str());
++    if (g_fps != 30 && g_fps != 60) g_fps = 0;
++    DEVMODEW dm = {};
++    dm.dmSize = sizeof dm;
++    int hz = EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) ? int(dm.dmDisplayFrequency) : 0;
++    bool vsync = GetPrivateProfileIntW(L"render", L"vsync", 1, ini.c_str()) != 0;
++    if (g_fps == 60 && (!vsync || hz < 59 || hz > 61)) g_capTicks = g_freq.QuadPart / 60;  // a 60 Hz display keeps the pace itself
++    TFLOG("engine: pictures per second %d (0: the display's), display %d Hz%s", g_fps, hz, g_capTicks ? ", paced here" : "");
+     if (g_interpolate) {
+         // call rel32 at 0x44a4c6 -> RaceFrameEnd
+         uint8_t call[5] = {0xE8};
+diff --git a/runtime/extras.cpp b/runtime/extras.cpp
+index b0f09e1..8c0c772 100644
+--- a/runtime/extras.cpp
++++ b/runtime/extras.cpp
+@@ -21,6 +21,7 @@
+ #include "log.h"
+ #include "patch.h"
+ #include "input.h"
++#include "rumble.h"
+ #include "engine.h"
+ 
+ namespace {
+@@ -99,6 +100,7 @@ const char kHelpBackExtras[] = "RETURN TO EXTRAS";
+ const char kHelpQol[] = "OPTIONAL FIXES FOR ANNOYANCES";
+ const char kHelpStorm[] = "LIGHTNING FLASHES IN STORMS";
+ const char kHelpFilter[] = "SMOOTH OR PIXELATED TEXTURES";
++const char kHelpVib[] = "CONTROLLER VIBRATION";
+ const char kHelpSpin[] = "SUDDEN SPINS WHEN THE CAR SLIDES";
+ 
+ void SetText(uint8_t* item, const char* s) {
+@@ -274,6 +276,8 @@ int __stdcall ExtrasState(void* arg) { return RunMenu(g_extras, kExtrasState, ar
+ void RefreshQolLabels() {
+     SetText(g_qol.item(0), EngineStormFlash() ? "STORM FLASHES  ON" : "STORM FLASHES  OFF");
+     SetText(g_qol.item(1), EngineSpinReduce() ? "CANNED SPINS  OFF" : "CANNED SPINS  ON");
++    static const char* const kVib[] = {"VIBRATION  OFF", "VIBRATION  REDUCED", "VIBRATION  ORIGINAL"};
++    SetText(g_qol.item(2), kVib[RumbleMode()]);
+ }
+ void __stdcall ToggleStorm(void*, void*) {
+     EngineSetStormFlash(!EngineStormFlash());
+@@ -283,6 +287,8 @@ void __stdcall ToggleSpin(void*, void*) {
+     EngineSetSpinReduce(!EngineSpinReduce());
+     RefreshQolLabels();
+ }
++void __stdcall VibDown(void*, void*) { RumbleSetMode((RumbleMode() + 2) % 3); RefreshQolLabels(); }
++void __stdcall VibUp(void*, void*) { RumbleSetMode((RumbleMode() + 1) % 3); RefreshQolLabels(); }
+ int __stdcall QolState(void* arg) { return RunMenu(g_qol, kQolState, arg, RefreshQolLabels); }
+ 
+ // Graphics setup (state 0x1e, menu 0x4b6600): the resolution and detail items do nothing useful any more
+@@ -322,39 +328,62 @@ bool IsPadDevice(int dev) {
+     int type = *reinterpret_cast<int*>(0x60c4b0 + dev * 0x88);
+     return type == 0 || type == 2;
+ }
++// The joystick type at cfg+0x130 + player*0x84 (0 digital, 1 analogue; "SELECT JOYSTICK TYPE" on the options
++// screen) must be analogue: digital only knows full left/right and buttons, so triggers do nothing. pad_assigned=4
++// and later mark that; anything the player picks on the options screen afterwards is left alone.
++constexpr UINT kPlayer = 0x84;  // a player's controls, from cfg+0xfc
+ void AssignPadOnce() {
+     std::wstring ini = tf::IniPath();
++    if (!InputPadConnected()) return;  // try again next launch
+     int done = GetPrivateProfileIntW(L"input", L"pad_assigned", 0, ini.c_str());
+-    if (done >= 2) return;
++    uint8_t saved[kPlayer];
++    bool away = GetPrivateProfileStructW(L"input", L"pad_away", saved, kPlayer, ini.c_str()) != 0;
++    if (done >= 10 && !away) return;  // whatever the player picked since stays
+     uint8_t* c = Cfg();
+-    if (done == 1) {
+-        // Earlier tocafix set the pad to LOW: move it to the new PAD setting once.
+-        if (IsPadDevice(int(U(c, 0xfc))) && U(c, 0x100) == 1) { U(c, 0x100) = 4; SaveCfg(c); TFLOG("input: player 1 sensitivity LOW -> PAD"); }
+-        WritePrivateProfileStringW(L"input", L"pad_assigned", L"2", ini.c_str());
+-        return;
+-    }
+-    if (!InputPadConnected()) return;  // try again next launch
+-    int pad = -1;
+-    for (int i = 0; i < 0x12; ++i) {
+-        int type = *reinterpret_cast<int*>(0x60c4b0 + i * 0x88);
+-        if (type == 0 || type == 2) { pad = i; break; }
+-    }
++    int cur = int(U(c, 0xfc)), pad = IsPadDevice(cur) ? cur : -1;
++    for (int i = 0; pad < 0 && i < 0x12; ++i) if (IsPadDevice(i)) pad = i;
+     if (pad < 0) { TFLOG("input: pad connected but the game lists no joystick"); return; }
+-    int cur = int(U(c, 0xfc));
+-    int curType = cur >= 0 && cur < 0x12 ? *reinterpret_cast<int*>(0x60c4b0 + cur * 0x88) : -1;
+-    if (curType != 0 && curType != 2) {
++    WritePrivateProfileStringW(L"input", L"pad_assigned", L"10", ini.c_str());
++    if (away) WritePrivateProfileStringW(L"input", L"pad_away", nullptr, ini.c_str());
++    if (cur == pad && done >= 9) return;
++    if (away) {
++        memcpy(c + 0xfc, saved, kPlayer);
+         U(c, 0xfc) = uint32_t(pad);
+-        TFLOG("input: player 1 controller set to the pad (device %d, was %d)", pad, cur);
+     } else {
+-        TFLOG("input: player 1 already uses a joystick (device %d)", cur);
++        U(c, 0xfc) = uint32_t(pad);
++        U(c, 0x100) = 4;                              // sensitivity PAD (tocafix: 75% of LOW)
++        U(c, 0x128) = U(c, 0x12c) = U(c, 0x130) = 1;  // analogue acceleration, braking and joystick type
++        // Buttons, in the bindings in use (cfg+0x104) and in the joystick set (cfg+0x138): throttle RT and brake LT
++        // (stick up / down, only read when the pedals are not analogue), left, right, gear up A, gear down X, rear
++        // camera LB (the game's stick down is also the brake axis), change camera Y, horn L3 (B is free).
++        static const uint32_t kPad[9] = {4, 8, 1, 2, 0x10, 0x40, 0x100, 0x80, 0x1000};
++        for (int set : {0x104, 0x138}) for (int i = 0; i < 9; ++i) U(c, set + i * 4) = kPad[i];
+     }
+-    U(c, 0x100) = 4;  // sensitivity PAD (tocafix: 75% of LOW)
++    reinterpret_cast<void(__stdcall*)(int, int)>(0x492eb7)(pad, 1);
+     SaveCfg(c);
+-    TFLOG("input: player 1 sensitivity set to PAD");
+-    WritePrivateProfileStringW(L"input", L"pad_assigned", L"2", ini.c_str());
++    TFLOG("input: player 1 set to the pad, analogue (device %d, was %d%s)", pad, cur, away ? ", pad is back" : "");
++}
++// At start-up the game moves a player whose device is absent to a keyboard, with the default controls, and saves that
++// (0x44fd70). Keep the pad's controls so that AssignPadOnce can give them back when it is connected again.
++void __cdecl MissingDevices() {
++    uint8_t* c = Cfg();
++    if (c && int(U(c, 0xfc)) >= 4 && reinterpret_cast<int(__stdcall*)(int)>(0x492ab6)(int(U(c, 0xfc))) == -1) {
++        bool ok = WritePrivateProfileStructW(L"input", L"pad_away", c + 0xfc, kPlayer, tf::IniPath().c_str()) != 0;
++        TFLOG("input: the pad is away, player 1 drives with the keyboard (controls %s)", ok ? "kept" : "NOT kept");
++    }
++    reinterpret_cast<void(__cdecl*)()>(0x44fd70)();
+ }
+ 
+ void* __stdcall StateHandler(int id) {
++    // Choosing LINKUP with no link device leads to state 0, an empty screen the game never leaves (0x4697db):
++    // go back to the main menu instead.
++    if (id == 0) { TFLOG("frontend: empty state 0, back to the main menu"); id = 2; }
++    // Race mode menu (0x4b6918), item 4: LINKUP needs DirectPlay, which Windows 11 does not have. Hide it.
++    if (id == 0xb) {
++        *reinterpret_cast<uint32_t*>(0x4b6918 + kHdr + 4 * kItem + 0x2c) = 0;
++        int8_t& sel = *reinterpret_cast<int8_t*>(0x4b6918 + 0x29);
++        if (sel == 4) sel = 0;
++    }
+     static bool padChecked = false;
+     if (!padChecked && Cfg() && *reinterpret_cast<int*>(0x60d050) > 0) {
+         padChecked = true;
+@@ -473,13 +502,13 @@ void BuildMenus() {
+     g_cur = 0;
+     RefreshCheatLabels();
+ 
+-    // Quality of life screen: [STORM FLASHES ON/OFF] [CANNED SPINS ON/OFF] [BACK]
++    // Quality of life screen: [STORM FLASHES ON/OFF] [CANNED SPINS ON/OFF] [VIBRATION] [BACK]
+     memcpy(g_qol.b, g_cheats.b, kHdr);
+     memset(g_qol.b, 0, 0x20);
+     strcpy(reinterpret_cast<char*>(g_qol.b), "QUALITY OF LIFE");
+     U(g_qol.b, 0x20) = kQolState;
+     U(g_qol.b, 0x24) = kExtrasState;
+-    g_qol.b[0x28] = 3;
++    g_qol.b[0x28] = 4;
+     g_qol.b[0x29] = 0;
+     uint8_t* st = g_qol.item(0);
+     opt(st, reinterpret_cast<void*>(&ToggleStorm), reinterpret_cast<void*>(&ToggleStorm), kHelpStorm);
+@@ -491,7 +520,10 @@ void BuildMenus() {
+     U(sp, 0x24) = kQolState;
+     U(sp, 0x38) = 1;
+     U(sp, 0x3c) = 1;
+-    uint8_t* qb = g_qol.item(2);
++    uint8_t* vb = g_qol.item(2);
++    opt(vb, reinterpret_cast<void*>(&VibDown), reinterpret_cast<void*>(&VibUp), kHelpVib);
++    U(vb, 0x24) = kQolState;
++    uint8_t* qb = g_qol.item(3);
+     memcpy(qb, cb, kItem);
+     RefreshQolLabels();
+ }
+@@ -647,8 +679,15 @@ void PadSensInstall() {
+ }
+ 
+ void ExtrasInstall() {
++    // Preparing the menus (0x46a933) counts the link devices and stops at a NO LINK DEVICES message when there
++    // are none, at start-up and after every race: skip the message (0x46bb6f -> 0x46bb85).
++    bool quiet = !memcmp(reinterpret_cast<void*>(0x46bb6f), "\x8b\x45\x08\x50\x6a\x01", 6) && PatchBytes(0x46bb6f, "\xeb\x14", 2);
++    TFLOG("frontend: NO LINK DEVICES message %s", quiet ? "skipped" : "NOT skipped");
+     BuildMenus();
+     PadSensInstall();
++    bool keep = !memcmp(reinterpret_cast<void*>(0x44f816), "\xe8\x55\x05\x00\x00", 5) &&
++                CallTo(0x44f816, reinterpret_cast<const void*>(&MissingDevices));
++    TFLOG("input: controls of an absent pad %s", keep ? "kept" : "NOT kept");
+     uintptr_t base = uintptr_t(g_main.b);
+     for (uintptr_t at : kRefs) {
+         uint32_t old = *reinterpret_cast<uint32_t*>(at + 1);
+diff --git a/runtime/input.cpp b/runtime/input.cpp
+index 6e8f0f3..c790f94 100644
+--- a/runtime/input.cpp
++++ b/runtime/input.cpp
+@@ -1,4 +1,5 @@
+ #include "input.h"
++#include "pad.h"
+ #include <mmsystem.h>
+ #include <xinput.h>
+ #include "../common/shared.h"
+@@ -8,13 +9,23 @@
+ namespace {
+ 
+ using joyGetPosEx_t = MMRESULT(WINAPI*)(UINT, LPJOYINFOEX);
+-using XInputGetState_t = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
++using joyGetDevCapsA_t = MMRESULT(WINAPI*)(UINT_PTR, LPJOYCAPSA, UINT);
+ 
+ joyGetPosEx_t o_joyGetPosEx;
+-XInputGetState_t p_XInputGetState;
++joyGetDevCapsA_t o_joyGetDevCapsA;
+ bool g_triggers = true;
+ bool g_logged = false;
+ 
++// Left stick to the X axis. The game only ignores the middle 600 of 32768, less than many sticks are off when let go,
++// so the car drifts to one side: ignore the middle [input] deadzone percent (12), then grow from zero to full.
++int g_deadzone = 12;
++DWORD StickToX(int x) {
++    double dz = g_deadzone / 100.0, v = x / 32767.0, m = v < 0 ? -v : v;
++    m = m <= dz ? 0 : (m - dz) / (1 - dz);
++    if (m > 1) m = 1;
++    return DWORD(32768 + (v < 0 ? -m : m) * 32767);
++}
++
+ // Map triggers onto the Y axis: centre 32767, RT pushes towards 0 (throttle, same as stick up),
+ // LT pushes towards 65535 (brake, same as stick down). Both pressed = they cancel, like the stick would.
+ DWORD TriggersToY(BYTE lt, BYTE rt) {
+@@ -38,6 +49,7 @@ void SendKey(WORD scan, WORD vk, bool down) {
+     SendInput(1, &in, sizeof in);
+ }
+ 
++volatile WORD g_buttons = 0;  // pad buttons held while the game is in front
+ bool g_startDown = false, g_backDown = false;
+ WORD g_startScan = 0;  // key currently held on behalf of Start
+ 
+@@ -52,11 +64,14 @@ bool RaceMenu() { return *reinterpret_cast<volatile short*>(0x4dca9e) != 0; }
+ DWORD WINAPI ButtonThread(void*) {
+     for (;;) {
+         Sleep(16);
+-        XINPUT_STATE st;
+-        if (!p_XInputGetState || p_XInputGetState(0, &st) != ERROR_SUCCESS) { Sleep(500); continue; }
+-        DWORD pid = 0;
+-        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+-        WORD b = pid == GetCurrentProcessId() ? st.Gamepad.wButtons : 0;
++        XINPUT_GAMEPAD g;
++        if (!PadGet(g)) g = {};
++        WORD b = g.wButtons;
++        static WORD lastButtons = 0;
++        static int logged = 0;
++        if (b != lastButtons && logged < 600) { ++logged; TFLOG("input: pad buttons 0x%04x", b); }
++        lastButtons = b;
++        g_buttons = b;
+         bool race = InRace();
+         bool start = (b & XINPUT_GAMEPAD_START) != 0;
+         if (start != g_startDown) {
+@@ -77,38 +92,62 @@ DWORD WINAPI ButtonThread(void*) {
+     }
+ }
+ 
++// Joystick 0 is player 1's pad, whichever kind it is (pad.h), always in an Xbox pad's order. Other joysticks are
++// Windows' own, except the same pads showing up again.
+ MMRESULT WINAPI h_joyGetPosEx(UINT id, LPJOYINFOEX ji) {
+-    MMRESULT r = o_joyGetPosEx(id, ji);
+-    if (r != JOYERR_NOERROR || !ji || !p_XInputGetState) return r;
+-    XINPUT_STATE st;
+-    // Joystick 0 = first XInput pad. Good enough for a single pad; multiple pads can come later.
+-    if (id > 3 || p_XInputGetState(id, &st) != ERROR_SUCCESS) return r;
+-    WORD b = st.Gamepad.wButtons;
+-
++    PadWaitReady();
++    XINPUT_GAMEPAD g;
++    if (!ji || id != 0 || !PadGet(g)) {
++        JOYCAPSA c = {};
++        if (id != 0 && PadPresent() && o_joyGetDevCapsA && o_joyGetDevCapsA(id, &c, sizeof c) == JOYERR_NOERROR &&
++            PadIsDuplicate(id, c.wMid, c.wPid)) return JOYERR_UNPLUGGED;
++        return o_joyGetPosEx(id, ji);
++    }
++    WORD b = g.wButtons;
+     bool race = InRace();
++    static const WORD kOrder[10] = {XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
++        XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_START,
++        XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB};
++    ji->dwButtons = ji->dwButtonNumber = 0;
++    for (int i = 0; i < 10; ++i) if (b & kOrder[i]) { ji->dwButtons |= 1u << i; ++ji->dwButtonNumber; }
++    ji->dwZpos = ji->dwRpos = ji->dwUpos = ji->dwVpos = 32767;
++    ji->dwPOV = JOY_POVCENTERED;
+     // D-pad left/right overrides steering (menus).
+-    if (ji->dwFlags & JOY_RETURNX) {
+-        if (b & XINPUT_GAMEPAD_DPAD_LEFT) ji->dwXpos = 0;
+-        else if (b & XINPUT_GAMEPAD_DPAD_RIGHT) ji->dwXpos = 65535;
+-    }
+-    if (!(ji->dwFlags & JOY_RETURNY)) return r;
+-    if (!g_triggers || !race || RaceMenu()) {  // menus: the D-pad, never the triggers
++    ji->dwXpos = race ? StickToX(g.sThumbLX) : DWORD(g.sThumbLX + 32768);
++    if (b & XINPUT_GAMEPAD_DPAD_LEFT) ji->dwXpos = 0;
++    else if (b & XINPUT_GAMEPAD_DPAD_RIGHT) ji->dwXpos = 65535;
++    if (!g_triggers || !race || RaceMenu()) {  // menus: the stick and the D-pad, never the triggers
++        ji->dwYpos = DWORD(32767 - g.sThumbLY);
+         if (b & XINPUT_GAMEPAD_DPAD_UP) ji->dwYpos = 0;
+         else if (b & XINPUT_GAMEPAD_DPAD_DOWN) ji->dwYpos = 65535;
+-        return r;
++        return JOYERR_NOERROR;
+     }
+-    // Y: triggers when either is pressed (throttle / brake), otherwise the D-pad (menus), otherwise centred.
++    // Y: triggers when either is pressed (throttle / brake), otherwise D-pad up, otherwise centred.
+     const BYTE t = XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+-    if (st.Gamepad.bLeftTrigger > t || st.Gamepad.bRightTrigger > t)
+-        ji->dwYpos = TriggersToY(st.Gamepad.bLeftTrigger, st.Gamepad.bRightTrigger);
++    if (g.bLeftTrigger > t || g.bRightTrigger > t) ji->dwYpos = TriggersToY(g.bLeftTrigger, g.bRightTrigger);
+     else if (b & XINPUT_GAMEPAD_DPAD_UP) ji->dwYpos = 0;
+-    else if (b & XINPUT_GAMEPAD_DPAD_DOWN) ji->dwYpos = 65535;
+     else ji->dwYpos = 32767;
+     if (!g_logged) {
+         g_logged = true;
+-        TFLOG("input: joystick %u Y axis now driven by triggers (XInput pad %u)", id, id);
++        TFLOG("input: joystick %u Y axis now driven by triggers", id);
+     }
+-    return r;
++    return JOYERR_NOERROR;
++}
++
++// The game asks for the number of buttons; Windows may not list the pad as joystick 0 itself.
++MMRESULT WINAPI h_joyGetDevCapsA(UINT_PTR id, LPJOYCAPSA c, UINT size) {
++    PadWaitReady();
++    MMRESULT r = o_joyGetDevCapsA(id, c, size);
++    if (id != 0 || !c || size < sizeof(JOYCAPSA) || !PadPresent()) return r;
++    if (r != JOYERR_NOERROR) {
++        memset(c, 0, sizeof *c);
++        strcpy(c->szPname, "Gamepad");
++        c->wXmax = c->wYmax = c->wZmax = c->wRmax = c->wUmax = c->wVmax = 65535;
++        c->wNumAxes = c->wMaxAxes = 2;
++        c->wMaxButtons = 32;
++    }
++    c->wNumButtons = 10;
++    return JOYERR_NOERROR;
+ }
+ 
+ } // namespace
+@@ -117,18 +156,23 @@ void InputInstall(HMODULE exe) {
+     wchar_t v[16];
+     GetPrivateProfileStringW(L"input", L"triggers", L"1", v, 16, tf::IniPath().c_str());
+     g_triggers = v[0] != L'0';
+-    HMODULE xi = LoadLibraryW(L"xinput1_4.dll");
+-    if (!xi) xi = LoadLibraryW(L"xinput9_1_0.dll");
+-    if (xi) p_XInputGetState = reinterpret_cast<XInputGetState_t>(GetProcAddress(xi, "XInputGetState"));
+-    TFLOG("input: XInput %s, triggers for throttle/brake %s", p_XInputGetState ? "available" : "NOT available",
+-          g_triggers ? "on" : "off");
++    PadInstall();
++    TFLOG("input: triggers for throttle/brake %s", g_triggers ? "on" : "off");
++    HookIat(exe, "WINMM.dll", "joyGetDevCapsA", reinterpret_cast<void*>(h_joyGetDevCapsA),
++            reinterpret_cast<void**>(&o_joyGetDevCapsA));
+     bool ok = HookIat(exe, "WINMM.dll", "joyGetPosEx", reinterpret_cast<void*>(h_joyGetPosEx),
+                       reinterpret_cast<void**>(&o_joyGetPosEx));
+     TFLOG("hook WINMM.dll!joyGetPosEx: %s", ok ? "ok" : "NOT FOUND");
+-    if (p_XInputGetState) CloseHandle(CreateThread(nullptr, 0, ButtonThread, nullptr, 0, nullptr));
++    g_deadzone = GetPrivateProfileIntW(L"input", L"deadzone", 12, tf::IniPath().c_str());
++    if (g_deadzone < 0 || g_deadzone > 50) g_deadzone = 12;
++    CloseHandle(CreateThread(nullptr, 0, ButtonThread, nullptr, 0, nullptr));
++}
++
++bool InputPadSkip() {
++    return (g_buttons & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) != 0;
+ }
+ 
+ bool InputPadConnected() {
+-    XINPUT_STATE st;
+-    return p_XInputGetState && p_XInputGetState(0, &st) == ERROR_SUCCESS;
++    PadWaitReady();
++    return PadPresent();
+ }
+diff --git a/runtime/input.h b/runtime/input.h
+index 8042f25..abf1266 100644
+--- a/runtime/input.h
++++ b/runtime/input.h
+@@ -1,9 +1,11 @@
+ #pragma once
+ #include <windows.h>
+ 
+-// Gamepad support via XInput. The game reads the joystick through winmm joyGetPosEx (X = steering,
++// Gamepad support (pad.h). The game reads the joystick through winmm joyGetPosEx (X = steering,
+ // Y = throttle/brake). We keep X from the pad and rebuild Y from the triggers.
+ void InputInstall(HMODULE exe);
+ 
+-// True if an XInput pad is connected (pad 0).
++// True if a pad is connected.
+ bool InputPadConnected();
++// A face button, Start or Back is held (skips the videos).
++bool InputPadSkip();
+diff --git a/runtime/music.cpp b/runtime/music.cpp
+index 02eb210..f120f43 100644
+--- a/runtime/music.cpp
++++ b/runtime/music.cpp
+@@ -8,6 +8,7 @@
+ #include "music.h"
+ #include <windows.h>
+ #include <mmsystem.h>
++#include <cmath>
+ #include <cstdio>
+ #include <algorithm>
+ #include <string>
+@@ -20,7 +21,16 @@ namespace {
+ 
+ constexpr DWORD kSpan = 10000000;
+ int g_track = 0;
+-int g_volume = 127;
++volatile int g_volume = 127;
++
++// The music volume is applied to the samples: since Windows Vista waveOutSetVolume changes the whole program's volume,
++// so the game's music setting (40 of 100 by default) also turned down the engine and every other sound.
++// Square root, so that the lower half of the game's 0..100 scale can be heard over the engine.
++void Scale(char* p, DWORD bytes) {
++    int v = std::min(100, int(g_volume)), k = int(std::sqrt(v / 100.0) * 256 + 0.5);
++    short* s = reinterpret_cast<short*>(p);
++    for (DWORD i = 0; i < bytes / 2; ++i) s[i] = short(s[i] * k / 256);
++}
+ 
+ std::wstring TrackPath(int t) {
+     wchar_t n[32];
+@@ -101,10 +111,13 @@ DWORD WINAPI StreamThread(void*) {
+         g_p.playing = false;
+         return 0;
+     }
+-    DWORD v = DWORD(g_volume) * 0xFFFF / 127;
+-    waveOutSetVolume(g_p.wo, v | (v << 16));
+-    constexpr int kBufs = 4;
+-    const DWORD kSize = wf.nAvgBytesPerSec / 4 / wf.nBlockAlign * wf.nBlockAlign;  // 250 ms each
++    // Windows remembers a program's volume: undo, once, what older versions left there.
++    if (!GetPrivateProfileIntW(L"audio", L"volume_restored", 0, tf::IniPath().c_str())) {
++        waveOutSetVolume(g_p.wo, 0xFFFFFFFF);
++        WritePrivateProfileStringW(L"audio", L"volume_restored", L"1", tf::IniPath().c_str());
++    }
++    constexpr int kBufs = 8;
++    const DWORD kSize = wf.nAvgBytesPerSec / 20 / wf.nBlockAlign * wf.nBlockAlign;  // 50 ms each
+     std::vector<char> mem(size_t(kSize) * kBufs);
+     WAVEHDR hdr[kBufs] = {};
+     for (int i = 0; i < kBufs; ++i) {
+@@ -122,6 +135,7 @@ DWORD WINAPI StreamThread(void*) {
+             DWORD want = std::min(kSize, dataLeft), n = 0;
+             if (!want || !ReadFile(f, hdr[i].lpData, want, &n, nullptr) || !n) { eof = true; continue; }
+             dataLeft -= n;
++            if (wf.wBitsPerSample == 16) Scale(hdr[i].lpData, n);
+             hdr[i].dwBufferLength = n;
+             hdr[i].dwFlags = 0;
+             waveOutPrepareHeader(g_p.wo, &hdr[i], sizeof hdr[i]);
+@@ -154,15 +168,6 @@ void Close() {
+     g_p.playing = false;
+ }
+ 
+-void ApplyVolume() {
+-    EnterCriticalSection(&g_lock);
+-    if (g_p.wo) {
+-        DWORD v = DWORD(g_volume) * 0xFFFF / 127;
+-        waveOutSetVolume(g_p.wo, v | (v << 16));
+-    }
+-    LeaveCriticalSection(&g_lock);
+-}
+-
+ using H = void*;
+ H __stdcall Open(DWORD drive) {
+     TFLOG("music: redbook_open(%lu) -> virtual CD (%ls)", (unsigned long)drive, tf::MusicDir().c_str());
+@@ -187,13 +192,14 @@ DWORD __stdcall Play(H, DWORD start, DWORD end) {
+     return g_p.thread ? 1 : 0;
+ }
+ DWORD __stdcall Stop(H) {
++    if (g_p.playing) TFLOG("music: stop track %d", g_track);
+     Close();
+     return 1;
+ }
+ DWORD __stdcall Status(H) { return g_p.playing ? 1 : 3; }
+ void __stdcall Volume(H, DWORD v) {
+     g_volume = int(v > 127 ? 127 : v);
+-    ApplyVolume();
++    TFLOG("music: volume %d", int(g_volume));
+ }
+ 
+ void HookOne(HMODULE exe, const char* name, void* fn) {
+diff --git a/runtime/pad.cpp b/runtime/pad.cpp
+new file mode 100644
+index 0000000..3237837
+--- /dev/null
++++ b/runtime/pad.cpp
+@@ -0,0 +1,227 @@
++#include "pad.h"
++#include <mmsystem.h>
++#include <cstdint>
++#include <cstdlib>
++#include <mutex>
++#include <type_traits>
++#include "log.h"
++
++namespace {
++
++using XGet_t = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
++using XSet_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
++XGet_t p_XGet;
++XSet_t p_XSet;
++
++// SDL3's functions, by hand: no headers or import library needed, and the game still runs without the DLL.
++struct Sdl {
++    void(__cdecl* SetMainReady)();
++    bool(__cdecl* SetHint)(const char*, const char*);
++    bool(__cdecl* Init)(uint32_t);
++    void(__cdecl* PumpEvents)();
++    void(__cdecl* FlushEvents)(uint32_t, uint32_t);
++    void(__cdecl* free)(void*);
++    uint32_t*(__cdecl* GetGamepads)(int*);
++    int(__cdecl* GetGamepadTypeForID)(uint32_t);
++    const char*(__cdecl* GetGamepadNameForID)(uint32_t);
++    uint16_t(__cdecl* GetGamepadVendorForID)(uint32_t);
++    uint16_t(__cdecl* GetGamepadProductForID)(uint32_t);
++    void*(__cdecl* OpenGamepad)(uint32_t);
++    void(__cdecl* CloseGamepad)(void*);
++    bool(__cdecl* GamepadConnected)(void*);
++    int16_t(__cdecl* GetGamepadAxis)(void*, int);
++    bool(__cdecl* GetGamepadButton)(void*, int);
++    bool(__cdecl* RumbleGamepad)(void*, uint16_t, uint16_t, uint32_t);
++} sdl;
++
++bool LoadSdl() {
++    HMODULE m = LoadLibraryW(L"SDL3.dll");  // beside TOURCARS.EXE
++    if (!m) return false;
++    bool ok = true;
++    auto get = [&](auto& f, const char* name) {
++        f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(GetProcAddress(m, name));
++        if (!f) { ok = false; TFLOG("pad: SDL3.dll lacks %s", name); }
++    };
++#define G(n) get(sdl.n, "SDL_" #n)
++    G(SetMainReady); G(SetHint); G(Init); G(PumpEvents); G(FlushEvents); G(free); G(GetGamepads);
++    G(GetGamepadTypeForID); G(GetGamepadNameForID); G(GetGamepadVendorForID); G(GetGamepadProductForID);
++    G(OpenGamepad); G(CloseGamepad); G(GamepadConnected); G(GetGamepadAxis); G(GetGamepadButton); G(RumbleGamepad);
++#undef G
++    return ok;
++}
++
++std::mutex g_mx;
++XINPUT_GAMEPAD g_other = {};          // SDL pad's last reading, as an Xbox pad
++volatile bool g_xThere = false, g_otherThere = false, g_useOther = false;
++volatile WORD g_vendor = 0, g_product = 0;
++volatile LONG g_motors = 0;           // heavy in the high half, light in the low one
++HANDLE g_ready = nullptr;             // set once SDL has looked around (or is not there)
++
++bool InFront() {
++    DWORD pid = 0;
++    HWND w = GetForegroundWindow();
++    return w && GetWindowThreadProcessId(w, &pid) && pid == GetCurrentProcessId();
++}
++
++bool Active(const XINPUT_GAMEPAD& g) {
++    return g.wButtons || g.bLeftTrigger > 60 || g.bRightTrigger > 60 || abs(g.sThumbLX) > 16000 || abs(g.sThumbLY) > 16000;
++}
++
++XINPUT_GAMEPAD ReadOther(void* p) {
++    XINPUT_GAMEPAD g = {};
++    // SDL_GamepadButton order, by position.
++    static const WORD kMap[15] = {XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
++        XINPUT_GAMEPAD_BACK, 0, XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB,
++        XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_DPAD_DOWN,
++        XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT};
++    for (int i = 0; i < 15; ++i)
++        if (kMap[i] && sdl.GetGamepadButton(p, i)) g.wButtons |= kMap[i];
++    auto up = [](int v) { return SHORT(v < -32767 ? 32767 : -v); };  // SDL: down is positive; XInput: up is
++    g.sThumbLX = sdl.GetGamepadAxis(p, 0);
++    g.sThumbLY = up(sdl.GetGamepadAxis(p, 1));
++    g.sThumbRX = sdl.GetGamepadAxis(p, 2);
++    g.sThumbRY = up(sdl.GetGamepadAxis(p, 3));
++    g.bLeftTrigger = BYTE(sdl.GetGamepadAxis(p, 4) >> 7);
++    g.bRightTrigger = BYTE(sdl.GetGamepadAxis(p, 5) >> 7);
++    return g;
++}
++
++DWORD WINAPI PadThread(void*) {
++    bool haveSdl = LoadSdl();
++    if (haveSdl) {
++        sdl.SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");  // SDL has no window here; InFront() decides
++        sdl.SetHint("SDL_NO_SIGNAL_HANDLERS", "1");
++        sdl.SetMainReady();
++        haveSdl = sdl.Init(0x2000);  // SDL_INIT_GAMEPAD
++    }
++    TFLOG("pad: SDL3 %s", haveSdl ? "ready" : "not available, Xbox pads only");
++    timeBeginPeriod(1);
++    void* pad = nullptr;
++    DWORD start = GetTickCount(), lookAt = start, xAt = start, sentAt = 0;
++    LONG sentX = 0, sentOther = 0;
++    for (;;) {
++        DWORD now = GetTickCount();
++        // Xbox pad. Asking for a pad that is not there is slow: only twice a second.
++        XINPUT_STATE st = {};
++        if (p_XGet && (g_xThere || int(now - xAt) >= 0)) {
++            bool there = p_XGet(0, &st) == ERROR_SUCCESS;
++            if (there != g_xThere) { TFLOG("pad: Xbox pad %s", there ? "connected" : "gone"); sentX = 0; }
++            g_xThere = there;
++            xAt = now + 500;
++        }
++        XINPUT_GAMEPAD g = {};
++        if (haveSdl) {
++            sdl.PumpEvents();
++            sdl.FlushEvents(0, 0xffff);
++            if (pad && !sdl.GamepadConnected(pad)) {
++                TFLOG("pad: SDL pad gone");
++                g_otherThere = false;
++                sdl.CloseGamepad(pad);
++                pad = nullptr;
++            }
++            if (!pad && int(now - lookAt) >= 0) {
++                lookAt = now + 250;
++                int n = 0;
++                uint32_t* ids = sdl.GetGamepads(&n);
++                for (int i = 0; ids && i < n && !pad; ++i) {
++                    int type = sdl.GetGamepadTypeForID(ids[i]);
++                    if (type == 2 || type == 3) continue;  // Xbox 360 / One: XInput's
++                    const char* name = sdl.GetGamepadNameForID(ids[i]);
++                    g_vendor = sdl.GetGamepadVendorForID(ids[i]);
++                    g_product = sdl.GetGamepadProductForID(ids[i]);
++                    TFLOG("pad: \"%s\" (type %d, %04x:%04x) found", name ? name : "?", type, g_vendor, g_product);
++                    pad = sdl.OpenGamepad(ids[i]);
++                    if (!pad) TFLOG("pad: could not open it");
++                    sentOther = 0;
++                }
++                if (ids) sdl.free(ids);
++            }
++            if (pad) {
++                g = ReadOther(pad);
++                std::lock_guard<std::mutex> l(g_mx);
++                g_other = g;
++                g_otherThere = true;
++            }
++        }
++        bool use = g_useOther;
++        if (g_otherThere != g_xThere) use = g_otherThere;
++        else if (g_otherThere) {
++            bool a = Active(g), x = Active(st.Gamepad);
++            if (a != x) use = a;
++        }
++        if (use != g_useOther) { g_useOther = use; TFLOG("pad: using the %s pad", use ? "SDL" : "Xbox"); }
++        // Motors: only the pad in use, sent on change; SDL's run out after a second, so they are sent again.
++        // Alt+F4 may end the game before it can say stop, and a pad left on would go on shaking.
++        static bool closing = false;
++        static DWORD closeAt = 0;
++        if ((GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F4) & 0x8000)) { closing = true; closeAt = now; }
++        if (closing && now - closeAt > 4000) closing = false;
++        LONG m = InFront() && !closing ? g_motors : 0;
++        LONG mx = use ? 0 : m, mo = use ? m : 0;
++        if (g_xThere && p_XSet && mx != sentX) {
++            XINPUT_VIBRATION v = {HIWORD(mx), LOWORD(mx)};
++            p_XSet(0, &v);
++            sentX = mx;
++        }
++        if (pad && (mo != sentOther || (mo && now - sentAt > 400))) {
++            sdl.RumbleGamepad(pad, HIWORD(mo), LOWORD(mo), 1000);
++            sentOther = mo;
++            sentAt = now;
++        }
++        if (!haveSdl || pad || now - start > 600) SetEvent(g_ready);  // some pads turn up a moment after SDL starts
++        Sleep(4);
++    }
++}
++
++}  // namespace
++
++void PadInstall() {
++    HMODULE xi = LoadLibraryW(L"xinput1_4.dll");
++    if (!xi) xi = LoadLibraryW(L"xinput9_1_0.dll");
++    if (xi) {
++        p_XGet = reinterpret_cast<XGet_t>(GetProcAddress(xi, "XInputGetState"));
++        p_XSet = reinterpret_cast<XSet_t>(GetProcAddress(xi, "XInputSetState"));
++    }
++    TFLOG("pad: XInput %s", p_XGet ? "available" : "NOT available");
++    g_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++    CloseHandle(CreateThread(nullptr, 0, PadThread, nullptr, 0, nullptr));
++}
++
++void PadWaitReady() {
++    static bool waited = false;
++    if (waited) return;
++    waited = true;
++    if (WaitForSingleObject(g_ready, 3000) != WAIT_OBJECT_0) TFLOG("pad: SDL3 is taking long to start");
++}
++
++bool PadIsOther() { return g_useOther; }
++bool PadPresent() { return g_xThere || g_otherThere; }
++
++bool PadGet(XINPUT_GAMEPAD& g) {
++    g = {};
++    if (!PadPresent()) return false;
++    if (g_useOther) {
++        std::lock_guard<std::mutex> l(g_mx);
++        g = g_other;
++    } else {
++        XINPUT_STATE st = {};
++        if (p_XGet(0, &st) != ERROR_SUCCESS) return false;
++        g = st.Gamepad;
++    }
++    if (!InFront()) g = {};
++    return true;
++}
++
++bool PadIsDuplicate(UINT id, WORD vendor, WORD product) {
++    if (g_otherThere && vendor == g_vendor && product == g_product) return true;
++    XINPUT_STATE st;
++    return vendor == 0x045E && g_xThere && id < 4 && p_XGet(id, &st) != ERROR_SUCCESS;
++}
++
++void PadRumble(WORD heavy, WORD light) { g_motors = LONG(MAKELONG(light, heavy)); }
++
++void PadStop() {
++    if (!PadPresent()) return;
++    g_motors = 0;
++    Sleep(40);  // time for the pad's thread to say so
++}
+diff --git a/runtime/pad.h b/runtime/pad.h
+new file mode 100644
+index 0000000..3ecc502
+--- /dev/null
++++ b/runtime/pad.h
+@@ -0,0 +1,21 @@
++#pragma once
++#include <windows.h>
++#include <xinput.h>
++
++// Player 1's pad: an Xbox one through XInput or a DualSense (or any other pad SDL3 knows) through SDL3.dll, both seen
++// as an Xbox pad with the buttons in the same places (Cross = A, Circle = B, Square = X, Triangle = Y).
++// With both plugged in, the one last used counts.
++void PadInstall();
++// The pad's state, all released while another window is in front. False if there is no pad.
++bool PadGet(XINPUT_GAMEPAD& g);
++bool PadPresent();
++// For the first question the game asks: gives SDL a moment to find its pads.
++void PadWaitReady();
++// Whether a WinMM device (its caps' maker and product) is one of the pads above under another number.
++bool PadIsDuplicate(UINT id, WORD vendor, WORD product);
++// Whether the pad in use is one of SDL's (a DualSense, say) and not an Xbox one.
++bool PadIsOther();
++// Motor speeds; kept until the next call.
++void PadRumble(WORD heavy, WORD light);
++// Motors off, for when the game ends.
++void PadStop();
+diff --git a/runtime/rumble.cpp b/runtime/rumble.cpp
+index c79e41b..e6466af 100644
+--- a/runtime/rumble.cpp
++++ b/runtime/rumble.cpp
+@@ -10,6 +10,7 @@
+ // against our car's position, and kerbs / off-road come from our car's own wheel surfaces (the kerb sound's
+ // loudness scales the kerb rumble).
+ #include "rumble.h"
++#include "pad.h"
+ #include <windows.h>
+ #include <xinput.h>
+ #include <cmath>
+@@ -23,9 +24,6 @@
+ 
+ namespace {
+ 
+-using XInputSetState_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
+-XInputSetState_t p_SetState;
+-
+ using SetFile_t = int(WINAPI*)(void*, const void*, int);
+ using H1_t = void(WINAPI*)(void*);
+ using H2_t = void(WINAPI*)(void*, int);
+@@ -50,7 +48,8 @@ struct Smp {
+ };
+ std::mutex g_mx;
+ std::map<void*, Smp> g_smp;
+-float g_strength = 1.0f;
++float g_strength[2] = {1.0f, 1.0f};  // Xbox pads; a DualSense and others, which shake less at the same speed
++volatile int g_mode = 2;  // see rumble.h
+ bool g_logged[3] = {};
+ 
+ int IdForImage(const void* p) {
+@@ -106,11 +105,13 @@ bool InRace() { return *reinterpret_cast<volatile int*>(0x52c580) != 0; }
+ 
+ // ---- our own car
+ // Cars are 0x53c-byte records at 0x4cd4c0; the viewed/player car's index is the byte at 0x4d3500, and the car's
+-// world position (16.16) is at +0xbc/+0xc0/+0xc4. Wheel surfaces: 0x4d3838[car*4 + wheel] (0 tarmac, 2 grass,
+-// 3 gravel; kerbs are other values).
++// world position (16.16) is at +0xbc/+0xc0/+0xc4. Surface under each wheel: the physics' own byte, at
++// 0x4c5b00 + car*0x338 + 0x328 + wheel (0 tarmac, 1 kerb, 2 grass, 3 gravel). The sound code's copy at 0x4d3838
++// never holds 1: 0x4253e0 keeps the previous surface there. Car record +0x517+wheel is 1 with the wheel off the ground.
+ int PlayerCar() { return *reinterpret_cast<volatile signed char*>(0x4d3500); }
+ const volatile int32_t* CarPos(int car) { return reinterpret_cast<const volatile int32_t*>(0x4cd4c0 + car * 0x53c + 0xbc); }
+-uint8_t WheelSurface(int car, int w) { return *reinterpret_cast<volatile uint8_t*>(0x4d3838 + car * 4 + w); }
++uint8_t WheelSurface(int car, int w) { return *reinterpret_cast<volatile uint8_t*>(0x4c5e28 + car * 0x338 + w); }
++bool WheelInAir(int car, int w) { return *reinterpret_cast<volatile uint8_t*>(0x4cd4c0 + car * 0x53c + 0x517 + w) == 1; }
+ // Whether the player is driving the car: 0x124-byte driver records at 0x4cc278, +8 = 1 while a human drives
+ // (0 during the pre-race intro drive, when 0x402be0 has handed the car to the AI), and the session phase
+ // (cfg+0x5f8): 7 and up once the session is over (scoreboard, the AI driving the car home, then leaving).
+@@ -138,12 +139,12 @@ int __stdcall Collide(const int32_t* pos, int type, const int32_t* strength, int
+         double dx = (pos[0] - p[0]) / 65536.0, dy = (pos[1] - p[1]) / 65536.0, dz = (pos[2] - p[2]) / 65536.0;
+         double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+         float st = std::min(1.0f, std::max(0.0f, float(*strength) / 65536.0f));
+-        if (g_contactLogged < 8) {
++        if (d <= kContactRadius && g_contactLogged < 100) {
+             ++g_contactLogged;
+             TFLOG("rumble: collision type %d strength %.2f at %.1f m from our car%s", type, st, d, d <= kContactRadius ? " -> rumble" : "");
+         }
+         if (d <= kContactRadius) {
+-            g_contactPulse = std::max(float(g_contactPulse), 0.45f + 0.55f * st);
++            g_contactPulse = std::max(float(g_contactPulse), 0.55f + 0.45f * std::min(1.0f, st * 2));
+             InterlockedIncrement(&g_contactSeq);
+         }
+     }
+@@ -208,12 +209,14 @@ DWORD WINAPI RumbleThread(void*) {
+         }
+         // Our own wheels decide whether it's us.
+         int car = PlayerCar();
+-        int offWheels = 0, kerbWheels = 0;
++        int offWheels = 0, kerbWheels = 0, roadWheels = 0;
+         if (race && car >= 0 && car < 32)
+             for (int w = 0; w < 4; ++w) {
++                if (WheelInAir(car, w)) continue;
+                 uint8_t sf = WheelSurface(car, w);
+                 if (sf == 2 || sf == 3) ++offWheels;
+-                else if (sf != 0 && sf != 1 && sf != 0x10) ++kerbWheels;
++                else if (sf == 1) ++kerbWheels;
++                else if (sf == 0) ++roadWheels;
+                 if (sf != 0 && !loggedSurf[sf]) { loggedSurf[sf] = true; TFLOG("rumble: our wheel on surface %u (kerb sound %.2f)", sf, kerbSound); }
+             }
+         if (race && car >= 0 && car < 32 && now - lastPosT >= 100) {
+@@ -231,8 +234,23 @@ DWORD WINAPI RumbleThread(void*) {
+             lastX = x; lastY = y; lastZ = z; lastPosT = now; lastCar = car;
+         }
+         float moving = float(std::min(1.0, std::max(0.0, (speed - 1.0) / 9.0)));  // 0 below ~1 m/s, full from 10 m/s
+-        float kerb = kerbWheels ? std::max(0.35f, kerbSound) : 0.0f;
++        static int kerbLogged = 0;
++        static bool wasKerb = false;
++        if (kerbWheels && !wasKerb && kerbLogged < 40) { ++kerbLogged; TFLOG("rumble: on a kerb (%d wheels, %.0f m/s)", kerbWheels, speed); }
++        // Usually one wheel touches a kerb for an instant, less than the motors take to spin up: start with a knock and
++        // keep going for at least 0.25 s after the last touch.
++        static DWORD kerbFrom = now, kerbUntil = now;
++        if (kerbWheels) {
++            if (int(now - kerbUntil) >= 0) kerbFrom = now;
++            kerbUntil = now + 250;
++        }
++        bool onKerb = race && int(kerbUntil - now) > 0;
++        wasKerb = kerbWheels > 0;
++        int mode = g_mode;
+         float off = offWheels / 4.0f;
++        // A kerb is felt as separate knocks, 7 to 10 a second, closer together the faster the car goes.
++        DWORD beat = DWORD(140 - 40 * std::min(1.0, speed / 40.0));
++        bool knock = (now - kerbFrom) % beat < beat * 3 / 5;
+         float slip = race && speed > 1.5 ? SlipSeverity() : 0.0f;
+         LONG seq = g_contactSeq;
+         if (seq != seenSeq) {
+@@ -241,20 +259,34 @@ DWORD WINAPI RumbleThread(void*) {
+             g_contactPulse = 0;
+         }
+         float L = 0, R = 0;
+-        if (race && focused) {
+-            L = std::max(jolt, off > 0 ? (0.20f + 0.40f * off) * moving : 0.0f);
+-            R = std::max(jolt * 0.8f, kerb > 0 ? (0.30f + 0.45f * kerb) * moving : 0.0f);
+-            if (slip > 0.05f) {  // half a full-strength kerb when spinning, lighter for a slide
++        if (race && focused && mode > 0) {
++            float ground = mode == 2 ? 1.0f : 0.5f;
++            L = jolt;
++            R = jolt * 0.8f;
++            if (off > 0) {  // grass and gravel: strong and low
++                L = std::max(L, (0.35f + 0.35f * off) * moving * ground);
++                R = std::max(R, 0.20f * moving * ground);
++            }
++            if (onKerb) {
++                float k = moving * (mode == 2 ? 1.0f : 0.6f);
++                R = std::max(R, (knock ? 1.0f : 0.25f) * k);
++                L = std::max(L, (knock ? 0.60f : 0.0f) * k);
++            }
++            // Tarmac: a faint hum all the time that grows with speed, as on the PlayStation.
++            if (mode == 2 && roadWheels && !onKerb) R = std::max(R, float(0.12 + 0.10 * std::min(1.0, speed / 50.0)) * moving);
++            if (mode == 2 && slip > 0.05f) {  // half a full-strength kerb when spinning, lighter for a slide
+                 R = std::max(R, 0.5f * (0.25f + 0.65f * slip));
+                 L = std::max(L, 0.5f * 0.35f * slip);
+             }
+         }
+-        jolt *= 0.80f;
++        jolt *= 0.90f;  // half in about 0.1 s
+         if (jolt < 0.02f) jolt = 0;
+-        WORD wl = WORD(std::min(1.0f, L * g_strength) * 65535), wr = WORD(std::min(1.0f, R * g_strength) * 65535);
++        // In 64 steps: the tarmac hum changes all the time, and each change is a message to the pad.
++        float strength = g_strength[PadIsOther() ? 1 : 0];
++        auto step = [strength](float v) { return WORD(int(std::min(1.0f, v * strength) * 64 + 0.5f) * 65535 / 64); };
++        WORD wl = step(L), wr = step(R);
+         if (wl != lastL || wr != lastR) {
+-            XINPUT_VIBRATION vib = {wl, wr};
+-            p_SetState(0, &vib);
++            PadRumble(wl, wr);
+             lastL = wl;
+             lastR = wr;
+         }
+@@ -272,15 +304,11 @@ void HookMss(HMODULE exe, const char* name, T hook, T& orig) {
+ void RumbleInstall(HMODULE exe) {
+     std::wstring ini = tf::IniPath();
+     int pct = GetPrivateProfileIntW(L"input", L"rumble", 100, ini.c_str());
+-    if (pct <= 0) return;
+-    g_strength = pct / 100.0f;
+-    HMODULE xi = LoadLibraryW(L"xinput1_4.dll");
+-    if (!xi) xi = LoadLibraryW(L"xinput9_1_0.dll");
+-    if (xi) p_SetState = reinterpret_cast<XInputSetState_t>(GetProcAddress(xi, "XInputSetState"));
+-    if (!p_SetState) {
+-        TFLOG("rumble: XInput not available");
+-        return;
+-    }
++    int xbox = GetPrivateProfileIntW(L"input", L"rumble_xbox", pct, ini.c_str());
++    int other = GetPrivateProfileIntW(L"input", L"rumble_dualsense", pct, ini.c_str());
++    g_strength[0] = std::min(300, std::max(0, xbox)) / 100.0f;
++    g_strength[1] = std::min(300, std::max(0, other)) / 100.0f;
++    g_mode = std::min(2, std::max(0, int(GetPrivateProfileIntW(L"input", L"vibration", 2, ini.c_str()))));
+     HookMss(exe, "_AIL_set_sample_file@12", h_SetFile, o_SetFile);
+     HookMss(exe, "_AIL_start_sample@4", h_Start, o_Start);
+     HookMss(exe, "_AIL_end_sample@4", h_End, o_End);
+@@ -309,5 +337,13 @@ void RumbleInstall(HMODULE exe) {
+         TFLOG("rumble: unexpected code at 0x424d30, no slip rumble");
+     }
+     CloseHandle(CreateThread(nullptr, 0, RumbleThread, nullptr, 0, nullptr));
+-    TFLOG("rumble: on (strength %d%%)", pct);
++    TFLOG("rumble: on (strength %d%% Xbox, %d%% DualSense, mode %d)", xbox, other, g_mode);
++}
++
++int RumbleMode() { return g_mode; }
++void RumbleSetMode(int mode) {
++    g_mode = std::min(2, std::max(0, mode));
++    const wchar_t v[2] = {wchar_t(L'0' + g_mode), 0};
++    WritePrivateProfileStringW(L"input", L"vibration", v, tf::IniPath().c_str());
++    TFLOG("rumble: mode %d", g_mode);
+ }
+diff --git a/runtime/rumble.h b/runtime/rumble.h
+index 65440bb..d425519 100644
+--- a/runtime/rumble.h
++++ b/runtime/rumble.h
+@@ -3,3 +3,7 @@
+ 
+ // XInput rumble on kerbs, off-road and contact.
+ void RumbleInstall(HMODULE exe);
++
++// 0 off, 1 reduced (impacts, light grass and kerbs), 2 original (nearly all the time, like the PlayStation game).
++int RumbleMode();
++void RumbleSetMode(int mode);
+diff --git a/runtime/video.cpp b/runtime/video.cpp
+index 4320d33..1112851 100644
+--- a/runtime/video.cpp
++++ b/runtime/video.cpp
+@@ -8,6 +8,7 @@
+ // D3D11 renderer fitted to the window, the 8-bit PCM soundtrack goes to waveOut, and MM_MCINOTIFY is posted when
+ // it ends or the player presses Enter / Esc / Space (Start and Back on the pad).
+ #include "video.h"
++#include "input.h"
+ #include <windows.h>
+ #include <mmsystem.h>
+ #include <wincodec.h>
+@@ -135,7 +136,7 @@ DWORD WINAPI PlayThread(void*) {
+         double t = double(now.QuadPart - t0.QuadPart) / double(freq.QuadPart);
+         int n = int(t * g_clip.fps);
+         if (n >= int(g_clip.frames.size())) break;
+-        bool keys = KeyDown(VK_RETURN) || KeyDown(VK_ESCAPE) || KeyDown(VK_SPACE);
++        bool keys = KeyDown(VK_RETURN) || KeyDown(VK_ESCAPE) || KeyDown(VK_SPACE) || InputPadSkip();
+         if (!keys) armed = true;
+         else if (armed) { skipped = true; break; }
+         if (n != shown && wic) {
+@@ -233,7 +234,15 @@ bool VideoMci(MCIDEVICEID id, UINT msg, DWORD_PTR flags, DWORD_PTR param, MCIERR
+     switch (msg) {
+     case MCI_PLAY: {
+         StopPlayback();
++        // The press that skipped the previous video is often still down here, and the game would stop this one with it:
++        // wait for it to be let go, and drop what it left in the queue.
++        for (int i = 0; i < 300 && (KeyDown(VK_RETURN) || KeyDown(VK_ESCAPE) || KeyDown(VK_SPACE) || InputPadSkip()); ++i) Sleep(5);
++        for (MSG k; PeekMessageA(&k, nullptr, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE);) {}
+         auto* p = reinterpret_cast<MCI_PLAY_PARMS*>(param);
++        if (!GetPrivateProfileIntW(L"video", L"intro", 1, tf::IniPath().c_str())) {  // over before it starts
++            g_clip.frames.clear();
++            g_clip.audio.clear();
++        }
+         g_notify = (flags & MCI_NOTIFY) && p ? reinterpret_cast<HWND>(p->dwCallback) : nullptr;
+         g_thread = CreateThread(nullptr, 0, PlayThread, nullptr, 0, nullptr);
+         if (flags & MCI_WAIT) {

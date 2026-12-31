@@ -1,0 +1,29 @@
+[workspace]
+members = ["crates/disc-image", "crates/toca-setup", "crates/toca-window", "crates/toca-launcher"]
+resolver = "3"
+exclude = ["vendor"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+sha2 = "0.11.1"
+windows-sys = "0.61"
+# Akita's launcher SDK, the same the Colin McRae Rally launcher uses.
+rea-launcher = { git = "https://github.com/akitaonrails/rea-launcher-sdk", tag = "v0.16.0" }
+rea-launcher-win32 = { git = "https://github.com/akitaonrails/rea-launcher-sdk", tag = "v0.16.0" }
+rea-launcher-ui = { git = "https://github.com/akitaonrails/rea-launcher-sdk", tag = "v0.16.0" }
+rea-launcher-build = { git = "https://github.com/akitaonrails/rea-launcher-sdk", tag = "v0.16.0" }
+
+# The window's Direct3D 12 way fails in 32-bit programs with the published
+# crate; one line of this copy differs (vendor/README.md).
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+strip = true

@@ -1,0 +1,51 @@
+name: Problema ou relato de teste / Problem or test report
+description: Conte como o jogo rodou no seu PC, bem ou mal. / Tell us how the game ran on your PC, well or not.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Nunca anexe arquivos do jogo. Tire nomes e pastas pessoais dos textos.
+        Never attach game files. Remove names and personal folders from the text.
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows
+      options:
+        - Windows 11
+        - Windows 10
+        - Outro / Other
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Detalhes / Details
+      description: "No launcher: Avançado → Copiar detalhes. / In the launcher: Advanced → Copy details."
+      render: text
+  - type: input
+    id: hardware
+    attributes:
+      label: Placa de vídeo e controle / Graphics card and controller
+  - type: checkboxes
+    id: worked
+    attributes:
+      label: O que funcionou? / What worked?
+      options:
+        - label: Instalar / Installing
+        - label: Abrir o launcher / Opening the launcher
+        - label: Vídeos de abertura / Opening videos
+        - label: Correr / Racing
+        - label: Controle e vibração / Controller and rumble
+        - label: Música e sons / Music and sounds
+        - label: Desinstalar / Uninstalling
+  - type: textarea
+    id: problem
+    attributes:
+      label: O que aconteceu? / What happened?
+      description: Deixe vazio se deu tudo certo. / Leave it empty if everything worked.
+  - type: textarea
+    id: log
+    attributes:
+      label: tocafix.log
+      description: Opcional; fica na pasta do jogo. / Optional; it is in the game's folder.
+      render: text

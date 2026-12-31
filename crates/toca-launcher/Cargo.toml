@@ -1,0 +1,33 @@
+[package]
+name = "toca-launcher"
+version = "1.0.0-beta.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Chooses how to play TOCA Touring Car Championship and starts it"
+publish = false
+
+# `pacote/montar.sh` installs it as "Jogar TOCA.exe".
+[[bin]]
+name = "TOCALauncher"
+path = "src/main.rs"
+
+[build-dependencies]
+rea-launcher-build.workspace = true
+
+[dependencies]
+toca-window = { path = "../toca-window" }
+rea-launcher.workspace = true
+rea-launcher-ui.workspace = true
+rea-launcher-win32.workspace = true
+
+[dependencies.windows-sys]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_LibraryLoader",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]

@@ -1,0 +1,5 @@
+# LLD, because GNU ld 2.47 mis-merges the raw-dylib import groups of
+# windows-sys (found in the Colin McRae Rally launcher).
+[target.i686-pc-windows-gnu]
+linker = "i686-w64-mingw32-gcc"
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

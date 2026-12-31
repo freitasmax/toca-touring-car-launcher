@@ -1,0 +1,7 @@
+/target/
+/terceiros/
+/publicar/
+*.bin
+*.cue
+*.iso
+*.zip

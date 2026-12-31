@@ -1,0 +1,44 @@
+[package]
+name = "toca-setup"
+version = "1.0.0-beta.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Installs TOCA Touring Car Championship from the player's own CD image"
+publish = false
+
+# Windows asks for an administrator to run any program with "setup" in its
+# name and no manifest: the tests' programs have none.
+[lib]
+name = "toca_from_disc"
+
+[[bin]]
+name = "TOCASetup"
+path = "src/main.rs"
+test = false
+
+[build-dependencies]
+rea-launcher-build.workspace = true
+
+[dependencies]
+disc-image = { path = "../disc-image" }
+toca-window = { path = "../toca-window" }
+rea-launcher.workspace = true
+rea-launcher-ui.workspace = true
+rea-launcher-win32.workspace = true
+sha2.workspace = true
+
+[dependencies.windows-sys]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Com",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+]
+
+[dev-dependencies]
+# The window is tested headless (egui_kittest).
+rea-launcher-ui = { workspace = true, features = ["testing"] }
