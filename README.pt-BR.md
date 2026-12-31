@@ -14,6 +14,8 @@ Este projeto não contém nenhum arquivo do jogo: você precisa ter a sua cópia
 > instalação por ISO, sem música. Funcionou ou não,
 > [conte para nós](../../issues/new/choose).
 
+<img src="docs/imagens/launcher-pt.jpg" width="660" alt="O launcher, com os três jeitos de jogar">
+
 ## O que ele faz
 
 - **Instalador simples**, em português e inglês, que lê a imagem do disco e
@@ -25,6 +27,8 @@ Este projeto não contém nenhum arquivo do jogo: você precisa ter a sua cópia
 - **Controles de Xbox e PlayStation** sem configurar nada, com vibração
   original, reduzida ou desligada. O launcher mostra os botões do controle
   conectado, ou as teclas quando não há controle.
+
+<img src="docs/imagens/imagem-pt.jpg" width="660" alt="As opções de imagem do launcher">
 
 ## O que você precisa
 
@@ -52,6 +56,8 @@ Não funciona com a versão de PlayStation nem com o *TOCA 2* e os seguintes.
    pasta de instalação.
 4. Clique em **Instalar** e depois em **Jogar agora**. Nas próximas vezes, use o
    atalho da área de trabalho.
+
+<img src="docs/imagens/instalador-pt.jpg" width="540" alt="O instalador reconhece o disco escolhido">
 
 Não precisa ser administrador, e a imagem do disco é apenas lida.
 
@@ -99,6 +105,7 @@ mantém os recordes e as configurações. A imagem do seu disco não é apagada.
 TOCA Touring Car Championship é © Codemasters. Este projeto não é afiliado à
 Codemasters nem à Electronic Arts, não contém arquivos do jogo e só roda a cópia
 que é sua.
+A arte do jogo que aparece nas fotos do launcher também é da Codemasters.
 
 O motor que faz o jogo rodar hoje é o
 [tocafix](https://github.com/tijayfly/tocafix), de tijayfly, com modificações

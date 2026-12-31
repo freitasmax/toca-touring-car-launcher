@@ -14,6 +14,8 @@ This project contains no game files: you need your own copy of the game.
 > installing from an ISO, without music. Whether it works or not, please
 > [tell us](../../issues/new/choose).
 
+<img src="docs/imagens/launcher-en.jpg" width="660" alt="The launcher, with the three ways to play">
+
 ## What it does
 
 - **A simple installer**, in English and Portuguese, that reads your disc image
@@ -25,6 +27,8 @@ This project contains no game files: you need your own copy of the game.
 - **Xbox and PlayStation controllers** with no setup, with original, reduced or
   no rumble. The launcher shows the buttons of the connected controller, or the
   keys when there is none.
+
+<img src="docs/imagens/imagem-en.jpg" width="660" alt="The launcher's picture options">
 
 ## What you need
 
@@ -50,6 +54,8 @@ It doesn't work with the PlayStation version, nor with *TOCA 2* and later games.
 3. Choose your disc image (if there is a CUE file, choose the CUE) and the
    folder to install in.
 4. Press **Install**, then **Play now**. From then on, use the desktop shortcut.
+
+<img src="docs/imagens/instalador-en.jpg" width="540" alt="The installer recognises the chosen disc">
 
 You don't need to be an administrator, and your disc image is only read.
 
@@ -97,6 +103,7 @@ and settings. Your disc image is not deleted.
 TOCA Touring Car Championship is © Codemasters. This project is not affiliated
 with Codemasters or Electronic Arts, contains no game files and only runs the
 copy you own.
+The game art seen in the launcher's pictures is Codemasters' too.
 
 The engine that runs the game today is
 [tocafix](https://github.com/tijayfly/tocafix), by tijayfly, with our changes.
