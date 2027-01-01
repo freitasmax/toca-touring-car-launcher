@@ -105,6 +105,9 @@ A person made the decisions, approved each step and tested it in the real game.
 [tocafix](https://github.com/tijayfly/tocafix), which this project is based on,
 also states that it was made with Claude's assistance.
 
+[REAL rating](https://www.realgoodai.org/real-rating): **5 (Full AI)**, from the
+official questionnaire, on December 31, 2026.
+
 ## Credits and rights
 
 TOCA Touring Car Championship is © Codemasters. This project is not affiliated

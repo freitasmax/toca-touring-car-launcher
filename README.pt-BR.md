@@ -108,6 +108,9 @@ real foram feitos por uma pessoa. O
 [tocafix](https://github.com/tijayfly/tocafix), em que o projeto se baseia,
 também declara ajuda do Claude.
 
+Nível na [escala REAL](https://www.realgoodai.org/real-rating): **5 (Full AI)**, pelo
+questionário oficial, em 31/12/2026.
+
 ## Créditos e direitos
 
 TOCA Touring Car Championship é © Codemasters. Este projeto não é afiliado à
